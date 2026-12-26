@@ -1,6 +1,7 @@
 setup.conf
 remotes.json
 ssdp-info.json
+client.pem
 
 html/dependencies/*
 !html/dependencies/README

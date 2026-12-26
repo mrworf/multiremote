@@ -83,7 +83,7 @@ from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, NoEncryption
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import threading
 
 # Extended dictionary mapping tags to their meanings
@@ -123,6 +123,46 @@ class Tag:
             if isinstance(tag_value, cls.TagValue) and tag_value.number == number:
                 return tag_value
         return cls.TagValue(number, f"Unknown Tag ({number})")
+
+def read_varint(payload, offset):
+    value = 0
+    for shift in range(0, 64, 7):
+        if offset >= len(payload):
+            raise ValueError('truncated protobuf integer')
+        byte = payload[offset]
+        offset += 1
+        if shift == 63 and byte > 1:
+            raise ValueError('oversized protobuf integer')
+        value |= (byte & 0x7f) << shift
+        if byte < 128:
+            return value, offset
+    raise ValueError('oversized protobuf integer')
+
+
+def pairing_status(payload):
+    # Only the outer message carries the status. Skip nested replies as bytes.
+    offset = 0
+    status = None
+    while offset < len(payload):
+        key, offset = read_varint(payload, offset)
+        field, wire_type = divmod(key, 8)
+        if not field or (field in (1, 2) and wire_type != 0):
+            raise ValueError('invalid pairing field')
+        if wire_type == 0:
+            value, offset = read_varint(payload, offset)
+            if field == 2:
+                status = value
+        elif wire_type == 2:
+            size, offset = read_varint(payload, offset)
+            offset += size
+            if offset > len(payload):
+                raise ValueError('truncated pairing field')
+        else:
+            raise ValueError(f'unsupported pairing wire type {wire_type}')
+    if status is None:
+        raise ValueError('missing pairing status')
+    return status
+
 
 class GoogleRemote:
     def __init__(self, server):
@@ -165,10 +205,10 @@ class GoogleRemote:
         ).serial_number(
             x509.random_serial_number()
         ).not_valid_before(
-            datetime.utcnow()
+            datetime.now(timezone.utc)
         ).not_valid_after(
             # Certificate valid for 10 years
-            datetime.utcnow() + timedelta(days=3650)
+            datetime.now(timezone.utc) + timedelta(days=3650)
         ).sign(private_key, hashes.SHA256())
 
         # Export public key (certificate)
@@ -181,7 +221,7 @@ class GoogleRemote:
             NoEncryption()
         )
 
-        with open('client.pem', 'wb') as file:
+        with open(filename, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
             file.write(cert_pem)
             file.write(key_pem)
 
@@ -219,25 +259,6 @@ class GoogleRemote:
         alpha_hex = binascii.hexlify(alpha)
         payload = [int(alpha_hex[i:i+2], 16) for i in range(0, len(alpha_hex), 2)]
         return payload
-
-    def parse_message(self, message: bytearray):
-        i = 0
-        parsed_message = {}
-
-        while i < len(message):
-            tag_number = message[i]
-            tag = Tag.from_number(tag_number)
-            i += 1
-
-            length = tag.length if tag.length is not None else message[i]
-            i += 1 if tag.length is None else 0
-
-            data = message[i:i+length]
-            i += length
-
-            parsed_message[tag.toInt()] = data
-
-        return parsed_message
 
     def recvall(self, sock, n):
         data = bytearray()
@@ -289,28 +310,18 @@ class GoogleRemote:
         service_name (str): The name of the service to pair with.
         device_name (str): The name of the device initiating the pairing.
 
-        Returns:
-        bool: True if pairing is successful, False otherwise.
         """
-
-        # Convert service and device names to bytes
-        service_bytes = service_name.encode()
-        device_bytes = device_name.encode()
-
-        logging.info('Sending pariring message')
-
-        # Construct the pairing message payload
-        payload = bytearray([
-            Tag.PROTOCOL_VERSION.toInt(), 2,  # Protocol version
-            Tag.STATUS_CODE.toInt(), 200, 1,  # Status code OK
-            Tag.PAIRING_MESSAGE.toInt(),  # Message tag for pairing
-            len(service_bytes) + len(device_bytes) + 6,  # Length of the message
-            Tag.SERVICE_NAME.toInt(), len(service_bytes), *service_bytes,  # Service name
-            Tag.DEVICE_NAME.toInt(), len(device_bytes), *device_bytes  # Device name
+        service = service_name.encode()
+        device = device_name.encode()
+        request = bytearray([
+            Tag.SERVICE_NAME.toInt(), len(service), *service,
+            Tag.DEVICE_NAME.toInt(), len(device), *device,
         ])
-
-        # Send payload size followed by the payload
-        self.send_message(payload)
+        self.send_message(bytearray([
+            Tag.PROTOCOL_VERSION.toInt(), 2,
+            Tag.STATUS_CODE.toInt(), 200, 1,
+            Tag.PAIRING_MESSAGE.toInt(), len(request), *request,
+        ]))
 
     def cmd_send_option(self):
         logging.info('Sending option message')
@@ -415,10 +426,6 @@ class GoogleRemote:
         ])
         self.send_message(payload)
 
-    def print_result(self, result):
-        for k,v in result.items():
-            logging.debug(f'{Tag.from_number(k).toString()} ({k}): {", ".join(str(e) for e in v)}')
-
     def print_payload(self, payload):
         # This assumes that all data is in the format of:
         # 1 byte = tag
@@ -448,11 +455,49 @@ class GoogleRemote:
             char_row = ''.join(printable_chars[i:i+8])
             logging.debug(f'{hex_row}  {char_row}')
 
+    def check_pairing_reply(self):
+        payload = self.receive_message()
+        logging.debug('Pairing reply %s', payload.hex())
+        status = pairing_status(payload)
+        if status != 200:
+            errors = {400: 'protocol error', 401: 'bad configuration', 402: 'incorrect pairing code'}
+            raise ValueError(f"status {status} ({errors.get(status, 'unknown error')})")
+
     def pair(self):
-        self.ssock = self.create_ssl_connection(self.server, 6467)
-        if self.ssock is not None:
-            self.state_machine(0)
-            self.ssock.close()
+        stage = 'connection'
+        try:
+            self.ssock = self.create_ssl_connection(self.server, 6467)
+            stage = 'initial request'
+            self.cmd_pair_remote('multiremote', 'multiremote')
+            self.check_pairing_reply()
+
+            stage = 'options'
+            self.cmd_send_option()
+            self.check_pairing_reply()
+
+            stage = 'configuration'
+            self.cmd_send_config()
+            self.check_pairing_reply()
+
+            stage = 'code verification'
+            while True:
+                code = input('Enter the six hexadecimal digits shown on the TV: ').strip()
+                if len(code) == 6 and all(c in string.hexdigits for c in code):
+                    break
+                print('Use exactly six characters from 0-9 and A-F.')
+            self.cmd_send_secret(code)
+            self.check_pairing_reply()
+            return True
+        except EOFError:
+            logging.error('Pairing cancelled before a code was entered')
+            return False
+        except (OSError, ValueError) as exc:
+            logging.error('Pairing failed during %s: %s', stage, exc)
+            return False
+        finally:
+            if self.ssock is not None:
+                self.ssock.close()
+                self.ssock = None
 
     def control_start(self):
         # Create a new thread that runs the state machine
@@ -523,36 +568,16 @@ class GoogleRemote:
         
     def state_machine(self, state):
         running = True
-        should_restart = False
         while running:
-            expect_status = True
             waitfor = None
-            if state == 0:
-                self.cmd_pair_remote('multiremote', 'multiremote')
-            elif state == 1:
-                self.cmd_send_option()
-            elif state == 2:
-                self.cmd_send_config()
-            elif state == 3:
-                secret = ''
-                while len(secret) != 6:
-                    secret = input('Please enter the six digit code shown on the display: ')
-                self.cmd_send_secret(secret)
-            elif state == 4:
-                logging.info('Remote has paired')
-                break
-                
-            elif state == 5:
-                expect_status = False
+            if state == 5:
                 pass # Let's get the info from chromecast
             elif state == 6:
                 self.cmd_send_app_info()
-                expect_status = False
                 waitfor = 18
             elif state == 7:
                 self.cmd_send_ack()
                 waitfor = [194, 162, 146]
-                expect_status = False
             elif state == 8:
                 logging.info('Statemachine is ready for input')
                 state = 9
@@ -573,7 +598,6 @@ class GoogleRemote:
                     except e:
                         logging.exception(f"Failed to execute command {command}")
 
-                expect_status = False
             else:
                 logging.info("State machine done")
                 break
@@ -595,7 +619,6 @@ class GoogleRemote:
                 payload = self.receive_message()
                 #logging.debug(f'Payload received ({len(payload)}):\n  {", ".join(str(e) for e in payload)}')
                 #self.print_hex(payload)
-                result = self.parse_message(payload)
                 # Handle unsolicited messages
                 if payload[0] == Tag.PING_MESSAGE.toInt():
                     #print('Received ping message, responding with pong')
@@ -645,26 +668,8 @@ class GoogleRemote:
                 # Ideally, we have a loop which waits on either data from the socket or from
                 # the remote itself. We should not be busy waiting like this.
             else:
-                if Tag.STATUS_CODE.toInt() not in result and expect_status:
-                    logging.warning('No result')
-                    #running = False
-                elif expect_status:
-                    status_code = result[Tag.STATUS_CODE.toInt()][0]
-                    if status_code != 200: # 144,3 = Error, 143,3 = Bad Configuration
-                        logging.error(f'Command failed, code {status_code}, payload size is {len(payload)}')
-                        self.print_hex(payload)
-                        self.print_payload(payload)
-                        running = False
-                        shouldrestart = True
-                    else:
-                        self.print_result(result)
-                        state += 1
-                else:
-                    state += 1
-                if state > 9:
-                    # Keep statemachine running
-                    state = 9
-        return shouldrestart
+                state = min(state + 1, 9)
+        return False
 
     def launch_app(self, app):
         self.queue.put({'cmd':'launch_app', 'value':app}) 
@@ -933,7 +938,9 @@ if __name__ == "__main__":
     remote = GoogleRemote(args.ip)
 
     if args.cmd == 'pair':
-        remote.pair()
+        if not remote.pair():
+            raise SystemExit(1)
+        print("Remote has paired")
     elif args.cmd == 'control':
         print('This just demos the remote control')
         remote.control_start()
